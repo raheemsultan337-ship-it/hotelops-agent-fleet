@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HotelOps dashboard</title>
+<style>
+  :root { --bg: #f6f6f4; --card: #fff; --line: #e4e4de; --ink: #1d1d1b; --muted: #66665f;
+          --ok: #1f7a4d; --warn: #a3621b; --bad: #a3261b; --info: #2c5d8f; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0; background: var(--bg); color: var(--ink); }
+  main { max-width: 1080px; margin: 0 auto; padding: 24px; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { font-size: 20px; margin: 0; }
+  h1 small { font-weight: 400; color: var(--muted); font-size: 14px; margin-left: 8px; }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
+  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .tile b { display: block; font-size: 28px; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .tile span { color: var(--muted); font-size: 13px; }
+  .tile.alert b { color: var(--bad); }
+  .meter { height: 6px; background: #ecece6; border-radius: 3px; margin-top: 8px; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--ok); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  article { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid #efefea; vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #ecece6; }
+  .s-closed { background: #e3f1e9; color: var(--ok); }
+  .s-escalated { background: #f6e3e1; color: var(--bad); }
+  .s-open, .s-assigned { background: #e4ecf5; color: var(--info); }
+  .s-proof_submitted, .s-qa_passed { background: #f5ecdf; color: var(--warn); }
+  .empty { color: var(--muted); }
+  form { display: grid; gap: 10px; max-width: 320px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 20px; }
+  label { display: grid; gap: 4px; font-size: 14px; }
+  input, button { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+  button { background: var(--ink); color: #fff; cursor: pointer; }
+  button.quiet { background: none; color: var(--muted); }
+  #error { color: var(--bad); min-height: 1em; }
+  @media (max-width: 760px) { .tiles, .grid { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>HotelOps <small>maintenance desk</small></h1>
+    <button id="signout" class="quiet" hidden>Sign out</button>
+  </header>
+  <p id="error" role="alert"></p>
+
+  <form id="login" hidden>
+    <label>Email <input name="email" type="email" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button>Sign in</button>
+  </form>
+
+  <section id="dash" hidden>
+    <div class="tiles">
+      <div class="tile"><b id="open">–</b><span>Open tickets</span></div>
+      <div class="tile" id="human-tile"><b id="human">–</b><span>Need a human</span></div>
+      <div class="tile"><b id="closed">–</b><span>Closed today (proof + QA + approval)</span></div>
+      <div class="tile"><b id="spend">–</b><span id="budget">AI spend today</span><div class="meter"><i id="meter" style="width:0"></i></div></div>
+    </div>
+    <div class="grid">
+      <article><h2>Tickets by status</h2><table id="status"></table></article>
+      <article><h2>AI cost today, by agent</h2><table id="cost"></table></article>
+    </div>
+    <article><h2>Needs a human</h2><table id="queue"></table></article>
+    <article><h2>Latest events</h2><table id="events"></table></article>
+  </section>
+</main>
+
+<script type="module">
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+
+const SUPABASE_URL = 'https://dyfnyunzltprjbrxwpuo.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_dsQz1ZFADl_NiJBziCQgcQ_9D07GbM3';  // public by design: RLS decides what it can read
+const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const $ = (id) => document.getElementById(id);
+let timer;
+
+const badge = (status) => Object.assign(document.createElement('span'), { className: `badge s-${status}`, textContent: status.replace('_', ' ') });
+const time = (r) => new Date(r.at ?? r.created_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+
+// textContent only: message bodies come from guests and must never be rendered as HTML
+function fill(table, rows, cols, emptyText = 'Nothing here') {
+  const head = document.createElement('tr');
+  for (const [label] of cols) head.append(Object.assign(document.createElement('th'), { textContent: label }));
+  const body = rows.map((r) => {
+    const tr = document.createElement('tr');
+    for (const [, key, num] of cols) {
+      const td = document.createElement('td');
+      const value = typeof key === 'function' ? key(r) : (r[key] ?? '');
+      value instanceof Node ? td.append(value) : (td.textContent = value);
+      if (num) td.className = 'num';
+      tr.append(td);
+    }
+    return tr;
+  });
+  if (!rows.length) body.push(Object.assign(document.createElement('tr'), { innerHTML: `<td class="empty" colspan="${cols.length}"></td>` }));
+  table.replaceChildren(head, ...body);
+  if (!rows.length) table.querySelector('.empty').textContent = emptyText;
+}
+
+async function load() {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const [status, cost, budget, queue, events, closed] = await Promise.all([
+    sb.from('v_ticket_counts').select(),
+    sb.from('v_cost_today').select(),
+    sb.from('settings').select('value').eq('key', 'daily_budget_usd').maybeSingle(),
+    sb.from('human_queue').select().order('at', { ascending: false }).limit(20),
+    sb.from('events').select('created_at, kind, ticket_id, inbound_id').order('id', { ascending: false }).limit(20),
+    sb.from('tickets').select('id', { count: 'exact', head: true }).eq('status', 'closed').gte('updated_at', today.toISOString()),
+  ]);
+  const failed = [status, cost, budget, queue, events, closed].find((r) => r.error);
+  $('error').textContent = failed ? failed.error.message
+    : budget.data ? '' : 'Signed in, but this email is not listed in the managers table.';
+
+  const counts = Object.fromEntries((status.data ?? []).map((r) => [r.status, r.tickets]));
+  $('open').textContent = ['open', 'assigned', 'proof_submitted', 'qa_passed'].reduce((s, k) => s + (counts[k] ?? 0), 0);
+  $('human').textContent = (queue.data ?? []).length;
+  $('human-tile').classList.toggle('alert', (queue.data ?? []).length > 0);
+  $('closed').textContent = closed.count ?? 0;
+  const spent = (cost.data ?? []).reduce((s, r) => s + Number(r.cost_usd), 0);
+  const cap = Number(budget.data?.value ?? 0);
+  $('spend').textContent = `$${spent.toFixed(4)}`;
+  $('budget').textContent = `AI spend today, of $${cap} cap`;
+  $('meter').style.width = `${cap ? Math.min(100, (spent / cap) * 100) : 0}%`;
+
+  fill($('status'), status.data ?? [], [['Status', (r) => badge(r.status)], ['Tickets', 'tickets', true]], 'No tickets yet');
+  fill($('cost'), cost.data ?? [], [['Agent', 'agent'], ['Runs', 'runs', true], ['Tokens (est.)', 'tokens', true], ['USD', 'cost_usd', true]], 'No AI calls today');
+  fill($('queue'), queue.data ?? [], [['When', time], ['Type', 'kind'], ['#', 'ref', true], ['From', 'sender'], ['Detail', 'detail']], 'Nothing waiting for a human');
+  fill($('events'), events.data ?? [], [['When', time], ['Event', 'kind'], ['Ticket', 'ticket_id', true], ['Message', 'inbound_id', true]]);
+}
+
+function show(signedIn) {
+  $('login').hidden = signedIn;
+  $('dash').hidden = !signedIn;
+  $('signout').hidden = !signedIn;
+  clearInterval(timer);
+  if (signedIn) { load(); timer = setInterval(load, 10000); }
+}
+
+$('login').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const { error } = await sb.auth.signInWithPassword({ email: f.get('email'), password: f.get('password') });
+  $('error').textContent = error ? error.message : '';
+  if (!error) show(true);
+});
+
+$('signout').addEventListener('click', async () => { await sb.auth.signOut(); $('error').textContent = ''; show(false); });
+
+const { data: { session } } = await sb.auth.getSession();
+show(Boolean(session));
+</script>
+</body>
+</html>
